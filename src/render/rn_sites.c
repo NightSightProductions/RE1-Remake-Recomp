@@ -238,12 +238,33 @@ void N_s_addref(CPU *c) {
 }
 // SetDepthStencilSurface(this, surface) outside the packet replay (shutdown): targets are set by the replay itself
 void N_s_set_depth_ignored(CPU *c) { if (SHADOW) { forward(c, 0x9c); return; } RETURN(0, 2); }
+// Guest memory the renderer allocates (rn_galloc) is given back when the game releases its object. Without this a
+// long session runs the 32-bit guest address space out of room: rn_galloc returns 0, a lock hands the engine
+// address 0 and the texture streaming threads crash copying into it.
+//   texture lock staging blocks: free at once (unlocks copy the data into a Metal buffer: the GPU never reads them)
+//   vertex / index buffer blocks: the GPU reads them in place, so they wait until it is done (FRAMES_BUSY + 1 frames)
+static struct { uint32_t addr, size, frame; } *gfree_q; static int ngfree, cgfree;
+static pthread_mutex_t gfree_mu = PTHREAD_MUTEX_INITIALIZER;
+static void gfree_later(uint32_t a, uint32_t size) {
+    if (!a) return;
+    pthread_mutex_lock(&gfree_mu);
+    if (ngfree == cgfree) { cgfree = cgfree ? cgfree * 2 : 256; gfree_q = realloc(gfree_q, sizeof *gfree_q * (size_t)cgfree); }
+    gfree_q[ngfree].addr = a; gfree_q[ngfree].size = size; gfree_q[ngfree].frame = present_count; ngfree++;
+    pthread_mutex_unlock(&gfree_mu);
+}
+static void gfree_sweep(void);   // each frame (frame_end)
+static void galloc_failed(const char *what, uint32_t size) {
+    static int n;
+    if (n < 16) { n++; rt_log("[rn] out of guest memory: %s of %u bytes not allocated", what, size); }
+}
 void N_s_release(CPU *c) {
     uint32_t o = ARG(0);
     RnObj *r = rn_get(o);
     if (r && r->kind == RN_SURF && r->owns) { surf_release(o, r); if (SHADOW) { forward(c, 8); return; } RETURN(0, 1); }
     // textures (a texture's level surfaces own nothing: the texture frees it)
     if (r && r->kind == RN_TEX && !SHADOW) mtlr_tex_destroy(r->tex);
+    if (r && r->kind == RN_TEX && r->lock_ptr) { rn_gfree(r->lock_ptr, r->lock_slice, RN_MEM_STAGING); r->lock_ptr = 0; r->lock_slice = 0; }
+    if (r && r->kind == RN_BUF) { for (int i = 0; i < r->nblk; i++) gfree_later(r->blk[i], r->size); r->nblk = 0; r->addr = 0; }
     if (r && r->kind != RN_SURF) rn_del(o);
     if (SHADOW) { forward(c, 8); return; }
     RETURN(0, 1);
@@ -263,6 +284,7 @@ static void frame_end(void) {
     present_count++;
     rn_frame++;
     rn_sweep_surfaces();
+    gfree_sweep();
     static int fps_on = -1; static double last, sum, worst; static int over20, over40, nft;
     if (fps_on < 0) fps_on = getenv("RT_RN_FPS") != NULL;
     if (fps_on) {   // RT_RN_FPS=1: frame times (present to present) every 120 frames
@@ -283,8 +305,11 @@ static void frame_end(void) {
         }
     }
     if (++frames % 120 == 0)
-        rt_log("[rn] frame %d: packets %d draws %d indexed %d clears %d copies %d skipped %d (no shader obj %d) instanced %d",
-               frames, rn_stat[7], rn_stat[0], rn_stat[1], rn_stat[2], rn_stat[3], rn_stat[4], rn_stat[5], rn_stat[6]);
+        rt_log("[rn] frame %d: packets %d draws %d indexed %d clears %d copies %d skipped %d (no shader obj %d) instanced %d; "
+               "guest memory %llu MiB (staging %llu, buffers %llu)",
+               frames, rn_stat[7], rn_stat[0], rn_stat[1], rn_stat[2], rn_stat[3], rn_stat[4], rn_stat[5], rn_stat[6],
+               (unsigned long long)((rn_gmem[RN_MEM_STAGING] + rn_gmem[RN_MEM_BUF]) >> 20),
+               (unsigned long long)(rn_gmem[RN_MEM_STAGING] >> 20), (unsigned long long)(rn_gmem[RN_MEM_BUF] >> 20));
     memset(rn_stat, 0, sizeof rn_stat);
     static int dump_at, dump_init, trace_at = -1;
     if (!dump_init) { dump_init = 1; const char *e = getenv("RT_METAL_DUMP"); dump_at = e ? atoi(e) : 0; }
@@ -368,13 +393,25 @@ void N_s_create_cube(CPU *c) {
     if (!SHADOW) RETURN(0, 8);
 }
 // locks: the engine writes into guest memory; the unlock uploads it. Native mode hands out a staging block per lock.
-static void lock_begin(RnObj *o, int face, int level, uint32_t lr, uint32_t rect) {
+// a staging block of at least size bytes for a lock (0 if the guest address space is full). A smaller block is
+// given back unless a lock into it is still open (uploads copy it at unlock, nothing else holds it).
+static uint32_t lock_block(RnObj *o, uint32_t size) {
+    if (o->lock_ptr && o->lock_slice >= size) return o->lock_ptr;
+    if (o->lock_ptr && !o->lock_data) rn_gfree(o->lock_ptr, o->lock_slice, RN_MEM_STAGING);
+    o->lock_ptr = rn_galloc(size, RN_MEM_STAGING); o->lock_slice = o->lock_ptr ? size : 0;
+    if (!o->lock_ptr) galloc_failed("texture lock staging", size);
+    return o->lock_ptr;
+}
+#define D3DERR_INVALIDCALL 0x8876086Cu
+// returns 0 when no staging memory could be had: the lock fails (LockRect's D3DERR_INVALIDCALL, a NULL pBits)
+// rather than handing the engine guest address 0
+static int lock_begin(RnObj *o, int face, int level, uint32_t lr, uint32_t rect) {
     uint32_t pitch, rows, size = mtlr_tex_level_size(o->tex, level, &pitch, &rows);
     o->lock_rect[0] = o->lock_rect[1] = o->lock_rect[2] = o->lock_rect[3] = 0;
     if (rect) { o->lock_rect[0] = (int)rd32(rect); o->lock_rect[1] = (int)rd32(rect + 4);
                 o->lock_rect[2] = (int)rd32(rect + 8) - o->lock_rect[0]; o->lock_rect[3] = (int)rd32(rect + 12) - o->lock_rect[1]; }
     if (!SHADOW) {   // a staging copy of the whole level; a rect lock points into it
-        if (o->lock_ptr == 0 || o->lock_slice < size) { o->lock_ptr = rn_galloc(size); o->lock_slice = size; }
+        if (!lock_block(o, size)) { wr32(lr, 0); wr32(lr + 4, 0); o->lock_data = 0; return 0; }
         int block, bpb = mtlr_tex_texel_bytes(o->tex, &block);
         uint32_t at = o->lock_ptr + (uint32_t)(o->lock_rect[1] / block) * pitch + (uint32_t)(o->lock_rect[0] / block * bpb);
         wr32(lr, pitch); wr32(lr + 4, at);
@@ -382,6 +419,7 @@ static void lock_begin(RnObj *o, int face, int level, uint32_t lr, uint32_t rect
     }
     o->lock_pitch = rd32(lr); o->lock_index = (uint32_t)(face << 8 | level);
     o->lock_data = rd32(lr + 4);
+    return 1;
 }
 static void lock_end(RnObj *o) {
     if (!o->lock_data) return;
@@ -403,15 +441,17 @@ void N_s_lock(CPU *c) {
     uint32_t t = ARG(0), level = ARG(1), lr = ARG(2), rect = ARG(3);
     if (SHADOW) forward(c, 0x4c);
     RnObj *o = rn_get(t);
-    if (o && o->tex) lock_begin(o, 0, (int)level, lr, rect);
-    if (!SHADOW) RETURN(0, 5);
+    int ok = 1;
+    if (o && o->tex) ok = lock_begin(o, 0, (int)level, lr, rect);
+    if (!SHADOW) RETURN(ok ? 0 : D3DERR_INVALIDCALL, 5);
 }
 void N_s_lock_cube(CPU *c) {
     uint32_t t = ARG(0), face = ARG(1), level = ARG(2), lr = ARG(3), rect = ARG(4);
     if (SHADOW) forward(c, 0x4c);
     RnObj *o = rn_get(t);
-    if (o && o->tex) lock_begin(o, (int)face, (int)level, lr, rect);
-    if (!SHADOW) RETURN(0, 6);
+    int ok = 1;
+    if (o && o->tex) ok = lock_begin(o, (int)face, (int)level, lr, rect);
+    if (!SHADOW) RETURN(ok ? 0 : D3DERR_INVALIDCALL, 6);
 }
 void N_s_unlock(CPU *c) {       // UnlockRect(this, level)
     RnObj *o = rn_get(ARG(0));
@@ -446,7 +486,7 @@ void N_s_lock_box(CPU *c) {
     if (o && o->tex) {
         uint32_t pitch, rows, size = mtlr_tex_level_size(o->tex, (int)level, &pitch, &rows);
         if (!SHADOW) {
-            if (!o->lock_ptr || o->lock_slice < size) { o->lock_ptr = rn_galloc(size); o->lock_slice = size; }
+            if (!lock_block(o, size)) { wr32(lb, 0); wr32(lb + 4, 0); wr32(lb + 8, 0); o->lock_data = 0; RETURN(D3DERR_INVALIDCALL, 5); }
             wr32(lb, pitch); wr32(lb + 4, pitch * rows); wr32(lb + 8, o->lock_ptr);
         }
         o->lock_pitch = rd32(lb); o->lock_index = level; o->lock_data = rd32(lb + 8); o->lock_rect[2] = 0;
@@ -526,10 +566,22 @@ void N_s_create_depth(CPU *c) {
 // the data lives in guest memory the GPU reads directly. Discarding locks on dynamic buffers rename: the draws
 // recorded so far keep the old block, the engine writes a new one (blocks are recycled after FRAMES+1 frames).
 #define FRAMES_BUSY 4              // a block retired at frame F is free once frame F + 4 starts (3 in flight + 1 ahead)
+// released buffers' blocks (gfree_later): one frame more than renaming waits, as the release may come from a
+// streaming thread while the render thread is between frames
+static void gfree_sweep(void) {
+    pthread_mutex_lock(&gfree_mu);
+    for (int i = 0; i < ngfree; ) {
+        if (present_count - gfree_q[i].frame < FRAMES_BUSY + 1) { i++; continue; }
+        rn_gfree(gfree_q[i].addr, gfree_q[i].size, RN_MEM_BUF);
+        gfree_q[i] = gfree_q[--ngfree];
+    }
+    pthread_mutex_unlock(&gfree_mu);
+}
 static void buffer_created(uint32_t b, uint32_t len, uint32_t usage) {
     RnObj *o = rn_put(b, RN_BUF);
     o->size = len; o->dynamic = (usage & 0x200) != 0;   // D3DUSAGE_DYNAMIC
-    o->addr = rn_galloc(len);
+    o->addr = rn_galloc(len, RN_MEM_BUF);
+    if (!o->addr) galloc_failed("vertex / index buffer", len);
     o->blk[0] = o->addr; o->blk_retired[0] = 0xFFFFFFFFu; o->nblk = 1; o->cur = 0;
 }
 // D3DLOCK_DISCARD on a dynamic buffer: the draws recorded so far keep the current block; the engine gets a block
@@ -539,7 +591,7 @@ static void buffer_discard(RnObj *o) {
     int pick = -1;
     for (int i = 0; i < o->nblk; i++)
         if (i != o->cur && o->blk_retired[i] != 0xFFFFFFFFu && present_count - o->blk_retired[i] >= FRAMES_BUSY) { pick = i; break; }
-    if (pick < 0 && o->nblk < 8) { pick = o->nblk++; o->blk[pick] = rn_galloc(o->size); }
+    if (pick < 0 && o->nblk < 8) { pick = o->nblk++; o->blk[pick] = rn_galloc(o->size, RN_MEM_BUF); }
     if (pick < 0) {   // all 8 busy: the oldest (a hazard only if the engine discards more than 8 times in 3 frames)
         pick = o->cur == 0 ? 1 : 0;
         for (int i = 0; i < 8; i++) if (i != o->cur && o->blk_retired[i] < o->blk_retired[pick]) pick = i;

@@ -37,7 +37,10 @@ int rn_native(void);                        // the engine's D3D9 code no longer 
 void rn_setup(void);                        // load the shaders, open the output (first use)
 
 #define SRENDER (rd32(0xd5a048u))           // sRender::mpInstance
-uint32_t rn_galloc(uint32_t size);          // guest memory for buffer data (64 KiB aligned regions, never freed yet)
+enum { RN_MEM_STAGING, RN_MEM_BUF, RN_MEM_N };   // guest memory the renderer holds: texture lock staging, buffer data
+uint32_t rn_galloc(uint32_t size, int kind);    // guest memory (64 KiB aligned regions), 0 when the address space is full
+void rn_gfree(uint32_t addr, uint32_t size, int kind);
+extern uint64_t rn_gmem[RN_MEM_N];               // bytes held, by kind, in the 64 KiB units gvm hands out (stats line)
 uint32_t rn_pixel_format(uint32_t d3dfmt, uint8_t *swizzle);
 uint8_t rn_vertex_format(uint8_t d3ddecltype);
 void rn_mark_readback(MtlTex t);             // every texture object with this Metal texture downloads on lock
