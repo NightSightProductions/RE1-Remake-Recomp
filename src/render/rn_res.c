@@ -47,7 +47,16 @@ uint32_t rn_token(void) {
     pthread_mutex_unlock(&mu);
     return t;
 }
-uint32_t rn_galloc(uint32_t size) { return gvm_alloc(0, size ? size : 1, 1, 4); }
+uint64_t rn_gmem[RN_MEM_N];
+static uint64_t gunits(uint32_t size) { return ((uint64_t)(size ? size : 1) + 0xFFFF) & ~0xFFFFull; }
+uint32_t rn_galloc(uint32_t size, int kind) {
+    uint32_t a = gvm_alloc(0, size ? size : 1, 1, 4);
+    if (a) __atomic_add_fetch(&rn_gmem[kind], gunits(size), __ATOMIC_RELAXED);
+    return a;
+}
+void rn_gfree(uint32_t addr, uint32_t size, int kind) {
+    if (addr && gvm_free(addr)) __atomic_sub_fetch(&rn_gmem[kind], gunits(size), __ATOMIC_RELAXED);
+}
 
 // ---------------- formats (the engine stores D3DFMT codes) ----------------
 #define FOURCC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
